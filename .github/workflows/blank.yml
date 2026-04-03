@@ -1,4 +1,4 @@
-name: distillation-limit-lab
+name: distillation-limit-lab-v3
 
 on:
   workflow_dispatch:
@@ -16,10 +16,14 @@ on:
         required: false
         default: "mlx-community/Qwen2.5-0.5B-Instruct-bf16"
 
+concurrency:
+  group: distillation-limit-lab-v3-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  smoke-and-artifact-build:
+  build-teacher-artifacts:
     runs-on: ${{ inputs.runner_label }}
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     env:
       PYTHONUNBUFFERED: "1"
@@ -28,9 +32,9 @@ jobs:
       VENV_DIR: ${{ github.workspace }}/.venv
       OUT_DIR: ${{ github.workspace }}/limit_outputs
       TEACHER_MODEL: ${{ inputs.teacher_model }}
-      STUDENT_MODEL: ${{ inputs.student_model }}
-      PREBUILD_PROMPT_COUNT: "16"
-      PREBUILD_MAX_NEW_TOKENS: "96"
+
+      PREBUILD_PROMPT_COUNT: "32"
+      PREBUILD_MAX_NEW_TOKENS: "192"
       TOPK: "8"
 
     steps:
@@ -46,16 +50,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-${{ runner.arch }}-pip-mlx-lm-v1
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-v3
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-pip-mlx-lm-
+            ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-
             ${{ runner.os }}-${{ runner.arch }}-pip-
 
-      - name: Cache Hugging Face model files
+      - name: Cache HF model files
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.hf-cache
-          key: ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.teacher_model }}-${{ inputs.student_model }}-v1
+          key: ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.teacher_model }}-v3
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.teacher_model }}-
             ${{ runner.os }}-${{ runner.arch }}-hf-
@@ -68,69 +72,45 @@ jobs:
           "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
           "${VENV_DIR}/bin/python" -m pip install mlx-lm numpy
 
-      - name: Write benchmark harness
+      - name: Write teacher artifact builder
         shell: bash
         run: |
           set -euxo pipefail
           mkdir -p scripts
           mkdir -p "${OUT_DIR}"
 
-          cat > scripts/limit_lab.py << 'PY'
+          cat > scripts/build_teacher_artifacts.py << 'PY'
           import json
           import os
           import platform
           import statistics
           import sys
           import time
-          from dataclasses import dataclass, asdict
 
           import mlx.core as mx
           from mlx_lm import load
 
           OUT_DIR = os.environ["OUT_DIR"]
           TEACHER_MODEL = os.environ["TEACHER_MODEL"]
-          STUDENT_MODEL = os.environ["STUDENT_MODEL"]
+          PREBUILD_PROMPT_COUNT = int(os.environ["PREBUILD_PROMPT_COUNT"])
+          PREBUILD_MAX_NEW_TOKENS = int(os.environ["PREBUILD_MAX_NEW_TOKENS"])
+          TOPK = int(os.environ["TOPK"])
 
           def now():
               return time.perf_counter()
 
-          def banner(t):
+          def banner(title):
               print("\n" + "=" * 140)
-              print(t)
+              print(title)
               print("=" * 140)
 
-          def section(t):
+          def section(title):
               print("\n" + "-" * 140)
-              print(t)
+              print(title)
               print("-" * 140)
 
-          @dataclass
-          class Result:
-              name: str
-              status: str
-              seconds: float
-              metrics: dict
-              notes: str
-
-          results = []
-
-          def save_json(name, obj):
-              path = os.path.join(OUT_DIR, name)
-              with open(path, "w", encoding="utf-8") as f:
-                  json.dump(obj, f, indent=2)
-              print(f"[FILE WRITE] {path}")
-
-          def record(name, t0, status, metrics=None, notes=""):
-              if metrics is None:
-                  metrics = {}
-              elapsed = round(now() - t0, 4)
-              r = Result(name=name, status=status, seconds=elapsed, metrics=metrics, notes=notes)
-              results.append(r)
-              print(f"[RESULT] {name} :: status={status} :: seconds={elapsed}")
-              print(json.dumps(metrics, indent=2))
-
           def prompts():
-              return [
+              base = [
                   "Act as a rubric designer. Produce a compact 5-category grading rubric for a Python coding agent.",
                   "Evaluate a hypothetical autonomous code repair agent. List measurable dimensions and numeric scoring bands.",
                   "Design an audit checklist for a coding model that edits files, runs tests, and reports failures.",
@@ -146,42 +126,54 @@ jobs:
                   "Create an evaluator guide for a repair model that patches failing unit tests safely.",
                   "Design a scorecard for a coding model that must explain its patch and failure analysis.",
                   "Generate a structured grading rubric for tool-using code agents in CI.",
-                  "Create a measurable benchmark guide for a Python agent that debugs runtime exceptions."
+                  "Create a measurable benchmark guide for a Python agent that debugs runtime exceptions.",
+                  "Produce a scored checklist for a model that repairs Python package imports and dependency errors.",
+                  "Create a numeric benchmark for an assistant that modifies tests after code changes.",
+                  "Write a concise evaluation guide for a coding model that must avoid destructive edits.",
+                  "Generate a rubric for a Python agent that diagnoses CI failures and proposes patches.",
+                  "Design a strict scorecard for a code assistant that must explain tradeoffs in each fix.",
+                  "Produce benchmark criteria for a model that rewrites slow Python functions safely.",
+                  "Create an assessment grid for a coding agent that resolves flaky unit tests.",
+                  "Write an evaluator rubric for an assistant that updates type hints and preserves behavior.",
+                  "Generate a grading system for a model that edits config files and Python together.",
+                  "Create a benchmark rubric for code agents that must preserve formatting and comments.",
+                  "Design a numeric checklist for a Python model that refactors duplicated logic.",
+                  "Produce an audit rubric for a code assistant handling bug reports with stack traces.",
+                  "Create a scoring guide for an autonomous patching model with limited context windows.",
+                  "Write a structured benchmark rubric for a Python agent that minimizes regression risk.",
+                  "Design criteria for a model that must propose minimal diffs to pass failing tests.",
+                  "Generate a compact evaluator sheet for a coding agent that debugs async Python code.",
               ]
+              return base[:PREBUILD_PROMPT_COUNT]
 
           def greedy_generate(model, tok, prompt_ids, max_new_tokens):
               current = mx.array([prompt_ids])
-              out = []
+              output_tokens = []
               t0 = now()
+
               for i in range(max_new_tokens):
                   logits = model(current)[:, -1, :]
-                  nxt = mx.argmax(logits, axis=-1)
-                  token_id = int(nxt.item())
-                  out.append(token_id)
+                  next_token = mx.argmax(logits, axis=-1)
+                  token_id = int(next_token.item())
+                  output_tokens.append(token_id)
+
                   if i < 4 or (i + 1) % 16 == 0:
-                      recent = tok.decode(out[-8:])
+                      recent = tok.decode(output_tokens[-8:])
                       print(f"[GEN TRACE] step={i+1:03d} token_id={token_id} recent={repr(recent)}")
-                  current = mx.concatenate([current, nxt[None, :]], axis=1)
+
+                  current = mx.concatenate([current, next_token[None, :]], axis=1)
+
                   if token_id == tok.eos_token_id:
                       print(f"[GEN TRACE] eos at step={i+1}")
                       break
+
               elapsed = now() - t0
               return {
-                  "tokens": out,
-                  "text": tok.decode(out),
+                  "tokens": output_tokens,
+                  "text": tok.decode(output_tokens),
                   "elapsed": elapsed,
-                  "tps": (len(out) / elapsed) if elapsed > 0 else 0.0
+                  "tps": (len(output_tokens) / elapsed) if elapsed > 0 else 0.0,
               }
-
-          def ce_loss(model, ids):
-              x = mx.array([ids])
-              logits = model(x)[:, :-1, :]
-              targets = x[:, 1:]
-              logits = mx.reshape(logits, (-1, logits.shape[-1]))
-              targets = mx.reshape(targets, (-1,))
-              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-              selected = mx.take_along_axis(logprobs, targets[:, None], axis=-1)
-              return -mx.mean(selected)
 
           def topk_snapshot(model, ids, topk):
               x = mx.array([ids])
@@ -197,163 +189,465 @@ jobs:
               }
 
           def main():
-              banner("[SYSTEM INIT] DISTILLATION LIMIT LAB")
-
-              os.makedirs(OUT_DIR, exist_ok=True)
-
+              banner("[SYSTEM INIT] BUILD TEACHER ARTIFACTS V3")
               print("[ENVIRONMENT]")
               print(f"Python   : {sys.version}")
               print(f"Platform : {platform.platform()}")
               print(f"Machine  : {platform.machine()}")
               print(f"Teacher  : {TEACHER_MODEL}")
-              print(f"Student  : {STUDENT_MODEL}")
-              print(f"HF_HOME  : {os.environ.get('HF_HOME')}")
+              print(f"Prompt Count : {PREBUILD_PROMPT_COUNT}")
+              print(f"Max New Tokens : {PREBUILD_MAX_NEW_TOKENS}")
+              print(f"TopK : {TOPK}")
 
-              prompt_list = prompts()[: int(os.environ.get("PREBUILD_PROMPT_COUNT", "16"))]
-              max_new_tokens = int(os.environ.get("PREBUILD_MAX_NEW_TOKENS", "96"))
-              topk = int(os.environ.get("TOPK", "8"))
+              os.makedirs(OUT_DIR, exist_ok=True)
 
-              save_json("prompt_set.json", prompt_list)
+              prompt_list = prompts()
+              with open(os.path.join(OUT_DIR, "prompt_set.json"), "w", encoding="utf-8") as f:
+                  json.dump(prompt_list, f, indent=2)
 
               section("[1] LOAD TEACHER")
               t0 = now()
               teacher_model, teacher_tok = load(TEACHER_MODEL)
               teacher_model.eval()
-              record("teacher_load", t0, "ok", notes="Teacher model loaded")
+              print(f"[RESULT] teacher_load_seconds={now()-t0:.4f}")
 
-              section("[2] BUILD TEACHER ARTIFACTS")
-              t0 = now()
-              generations = []
+              section("[2] GENERATE TEACHER ARTIFACTS")
+              artifacts = []
               tps_values = []
+              generated_token_counts = []
+
               for idx, prompt in enumerate(prompt_list):
-                  print(f"[PROMPT {idx+1}/{len(prompt_list)}] {prompt}")
-                  ids = teacher_tok.encode(prompt)
-                  gen = greedy_generate(teacher_model, teacher_tok, ids, max_new_tokens=max_new_tokens)
-                  snap = topk_snapshot(teacher_model, ids, topk)
-                  generations.append({
+                  print(f"\n[PROMPT {idx+1}/{len(prompt_list)}]")
+                  print(f"[PROMPT TEXT] {prompt}")
+                  prompt_ids = teacher_tok.encode(prompt)
+
+                  gen = greedy_generate(
+                      teacher_model,
+                      teacher_tok,
+                      prompt_ids,
+                      PREBUILD_MAX_NEW_TOKENS,
+                  )
+
+                  snap = topk_snapshot(teacher_model, prompt_ids, TOPK)
+
+                  artifacts.append({
                       "prompt_index": idx,
                       "prompt": prompt,
-                      "prompt_token_count": len(ids),
+                      "prompt_token_count": len(prompt_ids),
                       "generated_token_count": len(gen["tokens"]),
                       "generated_text": gen["text"],
                       "teacher_tps": gen["tps"],
                       "topk_ids": snap["topk_ids"],
                       "topk_logprobs": snap["topk_logprobs"],
                   })
+
                   tps_values.append(gen["tps"])
-                  print(f"[GEN SUMMARY] tokens={len(gen['tokens'])} elapsed={gen['elapsed']:.4f} tps={gen['tps']:.4f}")
-                  print(f"[TOPK SUMMARY] ids={snap['topk_ids']} logprobs={snap['topk_logprobs']}")
+                  generated_token_counts.append(len(gen["tokens"]))
 
-              save_json("teacher_artifacts.json", generations)
-              record(
-                  "teacher_artifact_build",
-                  t0,
-                  "ok",
-                  metrics={
-                      "prompt_count": len(generations),
-                      "max_new_tokens": max_new_tokens,
-                      "mean_teacher_tps": round(statistics.mean(tps_values), 4),
-                      "min_teacher_tps": round(min(tps_values), 4),
-                      "max_teacher_tps": round(max(tps_values), 4),
-                  },
-                  notes="Teacher text plus compressed top-k artifacts built"
-              )
+                  print(f"[GEN SUMMARY] prompt_index={idx}")
+                  print(f"[GEN SUMMARY] prompt_tokens={len(prompt_ids)}")
+                  print(f"[GEN SUMMARY] generated_tokens={len(gen['tokens'])}")
+                  print(f"[GEN SUMMARY] elapsed={gen['elapsed']:.4f}")
+                  print(f"[GEN SUMMARY] tps={gen['tps']:.4f}")
+                  print(f"[TOPK SUMMARY] ids={snap['topk_ids']}")
+                  print(f"[TOPK SUMMARY] logprobs={snap['topk_logprobs']}")
 
-              section("[3] LOAD STUDENT")
-              t0 = now()
-              student_model, student_tok = load(STUDENT_MODEL)
-              student_model.train()
-              record("student_load", t0, "ok", notes="Student model loaded")
-
-              section("[4] STUDENT REPLAY BENCHMARKS")
-              replay_windows = [64, 128, 192, 256]
-              replay_summary = []
-              for win in replay_windows:
-                  lane_t0 = now()
-                  losses = []
-                  token_counts = []
-                  for item in generations:
-                      text = item["prompt"] + "\n\n" + item["generated_text"]
-                      ids = student_tok.encode(text)[:win]
-                      if len(ids) < 2:
-                          continue
-                      loss = ce_loss(student_model, ids)
-                      loss_val = float(loss.item())
-                      losses.append(loss_val)
-                      token_counts.append(len(ids))
-                      print(f"[REPLAY] window={win} prompt_index={item['prompt_index']} tokens={len(ids)} loss={loss_val:.6f}")
-                  replay_summary.append({
-                      "window": win,
-                      "count": len(losses),
-                      "mean_loss": round(statistics.mean(losses), 6) if losses else None,
-                      "min_loss": round(min(losses), 6) if losses else None,
-                      "max_loss": round(max(losses), 6) if losses else None,
-                      "mean_tokens": round(statistics.mean(token_counts), 2) if token_counts else None,
-                      "seconds": round(now() - lane_t0, 4),
-                  })
-
-              save_json("replay_summary.json", replay_summary)
-
-              section("[5] SHORT-WINDOW GRADIENT STRESS")
-              grad_windows = [64, 96, 128]
-              grad_results = []
-              params = student_model.parameters()
-              seed_text = generations[0]["prompt"] + "\n\n" + generations[0]["generated_text"]
-
-              for win in grad_windows:
-                  lane_t0 = now()
-                  try:
-                      ids = student_tok.encode(seed_text)[:win]
-                      if len(ids) < 2:
-                          raise RuntimeError("Not enough ids for gradient test")
-
-                      def loss_fn(p):
-                          student_model.update(p)
-                          return ce_loss(student_model, ids)
-
-                      _ = mx.grad(loss_fn)(params)
-
-                      grad_results.append({
-                          "window": win,
-                          "status": "ok",
-                          "seconds": round(time.perf_counter() - lane_t0, 4),
-                          "notes": "Gradient pass completed"
-                      })
-                      print(f"[GRAD] window={win} status=ok")
-                  except Exception as e:
-                      grad_results.append({
-                          "window": win,
-                          "status": "error",
-                          "seconds": round(time.perf_counter() - lane_t0, 4),
-                          "notes": repr(e)
-                      })
-                      print(f"[GRAD] window={win} status=error error={repr(e)}")
-
-              save_json("grad_results.json", grad_results)
-
-              section("[6] SUMMARY")
               summary = {
-                  "results": [asdict(r) for r in results],
-                  "replay_summary": replay_summary,
-                  "grad_results": grad_results,
+                  "prompt_count": len(artifacts),
+                  "max_new_tokens": PREBUILD_MAX_NEW_TOKENS,
+                  "mean_teacher_tps": round(statistics.mean(tps_values), 4) if tps_values else None,
+                  "min_teacher_tps": round(min(tps_values), 4) if tps_values else None,
+                  "max_teacher_tps": round(max(tps_values), 4) if tps_values else None,
+                  "mean_generated_tokens": round(statistics.mean(generated_token_counts), 4) if generated_token_counts else None,
+                  "min_generated_tokens": min(generated_token_counts) if generated_token_counts else None,
+                  "max_generated_tokens": max(generated_token_counts) if generated_token_counts else None,
               }
-              save_json("summary.json", summary)
+
+              with open(os.path.join(OUT_DIR, "teacher_artifacts.json"), "w", encoding="utf-8") as f:
+                  json.dump(artifacts, f, indent=2)
+
+              with open(os.path.join(OUT_DIR, "teacher_artifact_summary.json"), "w", encoding="utf-8") as f:
+                  json.dump(summary, f, indent=2)
+
+              section("[3] FINAL SUMMARY")
               print(json.dumps(summary, indent=2))
 
           if __name__ == "__main__":
               main()
           PY
 
-      - name: Run artifact builder
+      - name: Build teacher artifacts
         shell: bash
         run: |
           set -euxo pipefail
-          "${VENV_DIR}/bin/python" scripts/limit_lab.py
+          "${VENV_DIR}/bin/python" scripts/build_teacher_artifacts.py
 
-      - name: Upload artifact bundle
+      - name: Upload teacher artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: teacher-artifacts-and-smoke
+          name: teacher-artifacts-v3
           path: |
             ${{ github.workspace }}/limit_outputs
-            ${{ github.workspace }}/scripts/limit_lab.py
+            ${{ github.workspace }}/scripts/build_teacher_artifacts.py
+
+  cheap-sweep:
+    needs: build-teacher-artifacts
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        replay_window: [64, 128, 192, 256, 384]
+        repeat_count: [1, 5]
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      VENV_DIR: ${{ github.workspace }}/.venv
+      STUDENT_MODEL: ${{ inputs.student_model }}
+      REPLAY_WINDOW: ${{ matrix.replay_window }}
+      REPEAT_COUNT: ${{ matrix.repeat_count }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download teacher artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: teacher-artifacts-v3
+          path: ${{ github.workspace }}/downloaded_artifacts
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-v3
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-
+            ${{ runner.os }}-${{ runner.arch }}-pip-
+
+      - name: Cache HF model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hf-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.student_model }}-v3
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.student_model }}-
+            ${{ runner.os }}-${{ runner.arch }}-hf-
+
+      - name: Create venv and install deps
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
+          "${VENV_DIR}/bin/python" -m pip install mlx-lm numpy
+
+      - name: Write cheap sweep script
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p scripts
+
+          cat > scripts/cheap_sweep.py << 'PY'
+          import json
+          import os
+          import platform
+          import statistics
+          import sys
+          import time
+
+          import mlx.core as mx
+          from mlx_lm import load
+
+          ARTIFACTS_PATH = os.path.join(
+              os.environ["GITHUB_WORKSPACE"],
+              "downloaded_artifacts",
+              "limit_outputs",
+              "teacher_artifacts.json",
+          )
+
+          STUDENT_MODEL = os.environ["STUDENT_MODEL"]
+          REPLAY_WINDOW = int(os.environ["REPLAY_WINDOW"])
+          REPEAT_COUNT = int(os.environ["REPEAT_COUNT"])
+
+          def now():
+              return time.perf_counter()
+
+          def section(title):
+              print("\n" + "-" * 140)
+              print(title)
+              print("-" * 140)
+
+          def ce_loss(model, ids):
+              x = mx.array([ids])
+              logits = model(x)[:, :-1, :]
+              targets = x[:, 1:]
+              logits = mx.reshape(logits, (-1, logits.shape[-1]))
+              targets = mx.reshape(targets, (-1,))
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              selected = mx.take_along_axis(logprobs, targets[:, None], axis=-1)
+              return -mx.mean(selected)
+
+          def main():
+              print("[CHEAP SWEEP ENVIRONMENT]")
+              print(f"Python        : {sys.version}")
+              print(f"Platform      : {platform.platform()}")
+              print(f"Machine       : {platform.machine()}")
+              print(f"Student Model : {STUDENT_MODEL}")
+              print(f"Replay Window : {REPLAY_WINDOW}")
+              print(f"Repeat Count  : {REPEAT_COUNT}")
+              print(f"Artifacts Path: {ARTIFACTS_PATH}")
+
+              with open(ARTIFACTS_PATH, "r", encoding="utf-8") as f:
+                  artifacts = json.load(f)
+
+              section("[1] LOAD STUDENT")
+              t0 = now()
+              student_model, student_tok = load(STUDENT_MODEL)
+              student_model.train()
+              print(f"[RESULT] student_load_seconds={now()-t0:.4f}")
+
+              section("[2] REPLAY LOOP")
+              losses = []
+              replay_token_counts = []
+
+              t0 = now()
+              for rep in range(REPEAT_COUNT):
+                  print(f"[REPEAT ROUND] {rep+1}/{REPEAT_COUNT}")
+                  for item in artifacts:
+                      text = item["prompt"] + "\n\n" + item["generated_text"]
+                      ids = student_tok.encode(text)[:REPLAY_WINDOW]
+                      if len(ids) < 2:
+                          continue
+                      loss = ce_loss(student_model, ids)
+                      loss_val = float(loss.item())
+                      losses.append(loss_val)
+                      replay_token_counts.append(len(ids))
+                      print(
+                          f"[REPLAY TRACE] rep={rep+1} prompt_index={item['prompt_index']} "
+                          f"tokens={len(ids)} loss={loss_val:.6f}"
+                      )
+
+              elapsed = now() - t0
+              summary = {
+                  "replay_window": REPLAY_WINDOW,
+                  "repeat_count": REPEAT_COUNT,
+                  "sample_count": len(losses),
+                  "seconds": round(elapsed, 4),
+                  "mean_loss": round(statistics.mean(losses), 6) if losses else None,
+                  "min_loss": round(min(losses), 6) if losses else None,
+                  "max_loss": round(max(losses), 6) if losses else None,
+                  "mean_tokens": round(statistics.mean(replay_token_counts), 4) if replay_token_counts else None,
+              }
+
+              print("\n[CHEAP SWEEP SUMMARY]")
+              print(json.dumps(summary, indent=2))
+
+              out_name = f"cheap-sweep-window-{REPLAY_WINDOW}-repeat-{REPEAT_COUNT}.json"
+              with open(out_name, "w", encoding="utf-8") as f:
+                  json.dump(summary, f, indent=2)
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run cheap sweep
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "${VENV_DIR}/bin/python" scripts/cheap_sweep.py
+
+      - name: Upload cheap sweep result
+        uses: actions/upload-artifact@v4
+        with:
+          name: cheap-sweep-${{ matrix.replay_window }}-${{ matrix.repeat_count }}
+          path: cheap-sweep-window-${{ matrix.replay_window }}-repeat-${{ matrix.repeat_count }}.json
+
+  ceiling-push:
+    needs: build-teacher-artifacts
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        grad_window: [64, 128, 192, 256]
+        repeat_grad: [1, 3]
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      VENV_DIR: ${{ github.workspace }}/.venv
+      STUDENT_MODEL: ${{ inputs.student_model }}
+      GRAD_WINDOW: ${{ matrix.grad_window }}
+      REPEAT_GRAD: ${{ matrix.repeat_grad }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download teacher artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: teacher-artifacts-v3
+          path: ${{ github.workspace }}/downloaded_artifacts
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-v3
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pip-mlx-limit-lab-
+            ${{ runner.os }}-${{ runner.arch }}-pip-
+
+      - name: Cache HF model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hf-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.student_model }}-v3
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-hf-${{ inputs.student_model }}-
+            ${{ runner.os }}-${{ runner.arch }}-hf-
+
+      - name: Create venv and install deps
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
+          "${VENV_DIR}/bin/python" -m pip install mlx-lm numpy
+
+      - name: Write ceiling push script
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p scripts
+
+          cat > scripts/ceiling_push.py << 'PY'
+          import json
+          import os
+          import platform
+          import sys
+          import time
+
+          import mlx.core as mx
+          from mlx_lm import load
+
+          ARTIFACTS_PATH = os.path.join(
+              os.environ["GITHUB_WORKSPACE"],
+              "downloaded_artifacts",
+              "limit_outputs",
+              "teacher_artifacts.json",
+          )
+
+          STUDENT_MODEL = os.environ["STUDENT_MODEL"]
+          GRAD_WINDOW = int(os.environ["GRAD_WINDOW"])
+          REPEAT_GRAD = int(os.environ["REPEAT_GRAD"])
+
+          def now():
+              return time.perf_counter()
+
+          def ce_loss(model, ids):
+              x = mx.array([ids])
+              logits = model(x)[:, :-1, :]
+              targets = x[:, 1:]
+              logits = mx.reshape(logits, (-1, logits.shape[-1]))
+              targets = mx.reshape(targets, (-1,))
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              selected = mx.take_along_axis(logprobs, targets[:, None], axis=-1)
+              return -mx.mean(selected)
+
+          def main():
+              print("[CEILING PUSH ENVIRONMENT]")
+              print(f"Python        : {sys.version}")
+              print(f"Platform      : {platform.platform()}")
+              print(f"Machine       : {platform.machine()}")
+              print(f"Student Model : {STUDENT_MODEL}")
+              print(f"Grad Window   : {GRAD_WINDOW}")
+              print(f"Repeat Grad   : {REPEAT_GRAD}")
+              print(f"Artifacts Path: {ARTIFACTS_PATH}")
+
+              with open(ARTIFACTS_PATH, "r", encoding="utf-8") as f:
+                  artifacts = json.load(f)
+
+              seed = artifacts[0]
+              seed_text = seed["prompt"] + "\n\n" + seed["generated_text"]
+
+              print("[1] LOAD STUDENT")
+              t0 = now()
+              student_model, student_tok = load(STUDENT_MODEL)
+              student_model.train()
+              print(f"[RESULT] student_load_seconds={now()-t0:.4f}")
+
+              ids = student_tok.encode(seed_text)[:GRAD_WINDOW]
+              print(f"[SEED] truncated_token_count={len(ids)}")
+
+              if len(ids) < 2:
+                  raise RuntimeError("Not enough tokens for gradient test")
+
+              params = student_model.parameters()
+              measurements = []
+
+              for rep in range(REPEAT_GRAD):
+                  print(f"\n[GRAD REP] {rep+1}/{REPEAT_GRAD}")
+
+                  def loss_fn(p):
+                      student_model.update(p)
+                      return ce_loss(student_model, ids)
+
+                  t0 = now()
+                  grads = mx.grad(loss_fn)(params)
+                  mx.eval(grads)
+                  elapsed = now() - t0
+
+                  measurements.append(elapsed)
+                  print(f"[GRAD RESULT] rep={rep+1} seconds={elapsed:.6f}")
+
+              summary = {
+                  "grad_window": GRAD_WINDOW,
+                  "repeat_grad": REPEAT_GRAD,
+                  "sample_token_count": len(ids),
+                  "seconds_each": [round(x, 6) for x in measurements],
+                  "mean_seconds": round(sum(measurements) / len(measurements), 6),
+                  "min_seconds": round(min(measurements), 6),
+                  "max_seconds": round(max(measurements), 6),
+              }
+
+              print("\n[CEILING PUSH SUMMARY]")
+              print(json.dumps(summary, indent=2))
+
+              out_name = f"ceiling-push-grad-{GRAD_WINDOW}-repeat-{REPEAT_GRAD}.json"
+              with open(out_name, "w", encoding="utf-8") as f:
+                  json.dump(summary, f, indent=2)
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run ceiling push
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "${VENV_DIR}/bin/python" scripts/ceiling_push.py
+
+      - name: Upload ceiling push result
+        uses: actions/upload-artifact@v4
+        with:
+          name: ceiling-push-${{ matrix.grad_window }}-${{ matrix.repeat_grad }}
+          path: ceiling-push-grad-${{ matrix.grad_window }}-repeat-${{ matrix.repeat_grad }}.json
